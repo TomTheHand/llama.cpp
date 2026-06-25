@@ -27,6 +27,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_SCORE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -150,6 +151,9 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // used by SERVER_TASK_TYPE_SCORE
+    int32_t score_context_tokens = 0;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -194,6 +198,7 @@ struct server_task {
         switch (type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_SCORE:
                 return true;
             default:
                 return false;
@@ -488,6 +493,19 @@ struct server_task_result_rerank : server_task_result {
     int32_t n_tokens;
 
     virtual json to_json() override;
+};
+
+struct server_task_result_score : server_task_result {
+    float logprob  = 0.0f;
+    bool  is_greedy = false;
+
+    virtual json to_json() override {
+        return json {
+            {"index",     index},
+            {"logprob",   logprob},
+            {"is_greedy", is_greedy},
+        };
+    }
 };
 
 struct server_task_result_error : server_task_result {

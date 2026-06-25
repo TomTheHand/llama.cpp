@@ -46,11 +46,12 @@ static uint32_t server_n_outputs_max(const common_params & params) {
         return n_batch;
     }
 
-    const uint32_t n_outputs_per_seq = 1 + common_speculative_n_max(&params.speculative);
-
-    const uint64_t n_outputs = (uint64_t) params.n_parallel * n_outputs_per_seq;
-
-    return std::max<uint32_t>(1, std::min<uint64_t>(n_batch, n_outputs));
+    // Allow up to n_batch outputs per decode to support /score tasks, which
+    // request logits at multiple continuation positions in a single pass.
+    // Memory is allocated on demand by output_reserve(), so this is just a
+    // ceiling — the buffer grows only as large as the actual number of logits
+    // positions requested per decode.
+    return n_batch;
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -376,6 +377,11 @@ struct server_slot {
     // (MTP supports splitting — uses task->need_embd() not need_embd())
     bool can_split() const {
         GGML_ASSERT(task);
+
+        // SCORE tasks need all logits in a single decode pass
+        if (task->type == SERVER_TASK_TYPE_SCORE) {
+            return false;
+        }
 
         return
             !task->need_embd() ||
@@ -2246,6 +2252,82 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void send_score(const server_slot & slot, const llama_batch & batch, int32_t /*batch_off*/) {
+        auto res = std::make_unique<server_task_result_score>();
+        res->id  = slot.task->id;
+        res->index = slot.task->index;
+
+        const int32_t n_ctx_score  = slot.task->score_context_tokens;
+        const int32_t n_cont_score = slot.task->n_tokens() - n_ctx_score;
+        const int32_t n_vocab      = llama_vocab_n_tokens(vocab);
+
+        float total_logprob = 0.0f;
+        bool  all_greedy    = true;
+
+        // Iterate over the batch to find positions with logits for this slot.
+        // Logits at position k predict token k+1, so positions [n_ctx-1 .. n_ctx+n_cont-2]
+        // predict continuation tokens [0 .. n_cont-1].
+        for (int i = 0; i < batch.n_tokens; ++i) {
+            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
+                continue;
+            }
+
+            const int32_t seq_pos = batch.pos[i];
+
+            // Check if this position predicts a continuation token
+            if (seq_pos < n_ctx_score - 1 || seq_pos >= n_ctx_score + n_cont_score - 1) {
+                continue;
+            }
+
+            // The continuation token that this position predicts
+            const llama_token target_token = slot.task->tokens[seq_pos + 1];
+
+            // Get logits for this position
+            const float * logits = llama_get_logits_ith(ctx_tgt, i);
+            if (logits == nullptr) {
+                SLT_ERR(slot, "failed to get logits at batch position %d\n", i);
+                continue;
+            }
+
+            // Compute logprob of target_token using logsumexp:
+            // logprob = logits[target] - log(sum(exp(logits[i])))
+            //         = logits[target] - max - log(sum(exp(logits[i] - max)))
+            float max_logit = logits[0];
+            for (int v = 1; v < n_vocab; ++v) {
+                if (logits[v] > max_logit) {
+                    max_logit = logits[v];
+                }
+            }
+
+            float sum_exp = 0.0f;
+            for (int v = 0; v < n_vocab; ++v) {
+                sum_exp += expf(logits[v] - max_logit);
+            }
+
+            const float token_logprob = logits[target_token] - max_logit - logf(sum_exp);
+            total_logprob += token_logprob;
+
+            // Check greedy: is target_token the argmax?
+            int32_t argmax_id = 0;
+            for (int v = 1; v < n_vocab; ++v) {
+                if (logits[v] > logits[argmax_id]) {
+                    argmax_id = v;
+                }
+            }
+            if (argmax_id != target_token) {
+                all_greedy = false;
+            }
+        }
+
+        res->logprob   = total_logprob;
+        res->is_greedy = all_greedy;
+
+        SLT_INF(slot, "sending score result, logprob = %f, n_tokens = %d\n",
+                total_logprob, slot.task->n_tokens());
+
+        queue_results.send(std::move(res));
+    }
+
     //
     // Functions to process the task
     //
@@ -2362,6 +2444,7 @@ private:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_SCORE:
                 {
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -3515,13 +3598,31 @@ private:
 
                         GGML_ASSERT(batch.size() > 0);
 
-                        // extract the logits only for the last token
-                        batch.set_output(batch.size() - 1, true);
+                        if (slot.task->type == SERVER_TASK_TYPE_SCORE) {
+                            // For scoring, we need logits at every position that
+                            // predicts a continuation token.
+                            // Logits at position k predict token k+1, so positions
+                            // [n_ctx-1, n_ctx+n_cont-2] predict the continuation.
+                            const int32_t n_ctx_score  = slot.task->score_context_tokens;
+                            const int32_t n_cont_score = slot.task->n_tokens() - n_ctx_score;
+                            const int32_t batch_base   = batch.size() - slot.task->n_tokens();
+                            for (int32_t i = n_ctx_score - 1; i < n_ctx_score + n_cont_score - 1; ++i) {
+                                if (batch_base + i >= 0 && batch_base + i < batch.size()) {
+                                    batch.set_output(batch_base + i, true);
+                                }
+                            }
+                            slot.i_batch = batch_base + n_ctx_score - 1;
+                        } else {
+                            // extract the logits only for the last token
+                            batch.set_output(batch.size() - 1, true);
+                            slot.i_batch = batch.size() - 1;
+                        }
 
                         slot.n_decoded = 0;
-                        slot.i_batch   = batch.size() - 1;
 
-                        slot.init_sampler();
+                        if (slot.task->need_sampling()) {
+                            slot.init_sampler();
+                        }
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
@@ -3731,6 +3832,13 @@ private:
 
                 if (slot.task->type == SERVER_TASK_TYPE_RERANK) {
                     send_rerank(slot, batch_view);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
+
+                if (slot.task->type == SERVER_TASK_TYPE_SCORE) {
+                    send_score(slot, batch_view, off);
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -4860,6 +4968,74 @@ void server_routes::init_routes() {
         };
 
         res->ok(models);
+        return res;
+    };
+
+    this->post_score = [this](const server_http_req & req) {
+        auto res = create_response();
+
+        try {
+            const json body = json::parse(req.body);
+
+            if (!body.contains("context") || !body.contains("continuation")) {
+                throw std::runtime_error("\"context\" and \"continuation\" are required");
+            }
+
+            // Accept either token arrays (int[]) or text (string)
+            auto get_tokens = [&](const json & val, bool add_special = false) -> llama_tokens {
+                if (val.is_string()) {
+                    return tokenize_mixed(ctx_server.vocab, val.get<std::string>(), add_special, true);
+                }
+                return val.get<llama_tokens>();
+            };
+
+            llama_tokens ctx_tokens    = get_tokens(body.at("context"), true);
+            llama_tokens cont_tokens  = get_tokens(body.at("continuation"), false);
+
+            if (ctx_tokens.empty()) {
+                throw std::runtime_error("\"context\" must contain at least one token");
+            }
+            if (cont_tokens.empty()) {
+                throw std::runtime_error("\"continuation\" must contain at least one token");
+            }
+
+            const int32_t n_ctx = (int32_t) ctx_tokens.size();
+
+            // Build the full sequence: context + continuation
+            llama_tokens all_tokens;
+            all_tokens.reserve(ctx_tokens.size() + cont_tokens.size());
+            all_tokens = ctx_tokens;
+            all_tokens.insert(all_tokens.end(), cont_tokens.begin(), cont_tokens.end());
+
+            // Create a SCORE task
+            server_task task(SERVER_TASK_TYPE_SCORE);
+            task.id = res->rd.get_new_id();
+            task.score_context_tokens = n_ctx;
+            task.tokens = server_tokens(all_tokens, false);
+            task.params.n_predict = 0;
+            task.params.cache_prompt = json_value(body, "cache_prompt", false);
+
+            // Submit and wait
+            std::vector<server_task> tasks;
+            tasks.push_back(std::move(task));
+            res->rd.post_tasks(std::move(tasks));
+
+            auto all_results = res->rd.wait_for_all(req.should_stop);
+            if (all_results.is_terminated) {
+                return res;
+            } else if (all_results.error) {
+                res->error(all_results.error->to_json());
+                return res;
+            } else if (all_results.results.size() != 1) {
+                res->error(format_error_response("score task produced unexpected number of results", ERROR_TYPE_SERVER));
+                return res;
+            }
+
+            res->ok(all_results.results[0]->to_json());
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        }
+
         return res;
     };
 
