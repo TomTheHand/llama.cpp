@@ -40,7 +40,7 @@ $argParts = @(
     '--model', "`"$modelPath`"",
     '--mmproj', "`"$mmprojPath`"",
     '--ctx-size', '8192',
-    '--parallel', '2',
+    '--parallel', '1',
     '--n-gpu-layers', '9999',
     '--flash-attn', 'on',
     '--no-warmup',
@@ -94,7 +94,7 @@ if (-not $ready) {
 Write-Host ''
 Write-Host '=== Running ARC-Challenge benchmark ==='
 Set-Location $benchDir
-python bench.py --url ('http://127.0.0.1:' + $port) --task arc-challenge --mode score --split test --workers 2 --output $resultFile --timeout 300
+python bench.py --url ('http://127.0.0.1:' + $port) --task arc-challenge --mode score --split test --output $resultFile --timeout 300
 
 $benchExit = $LASTEXITCODE
 
