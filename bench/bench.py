@@ -33,6 +33,7 @@ from tqdm import tqdm
 class TaskSpec:
     name: str
     dataset_path: str
+    dataset_config: Optional[str] = None
     dataset_split: str = "validation"
     doc_to_text: Callable[[dict], str] = field(default=lambda d: "")
     doc_to_choices: Callable[[dict], list[str]] = field(default=lambda d: [])
@@ -82,7 +83,8 @@ def arc_spec(variant: str = "ARC-Easy") -> TaskSpec:
         return labels.index(key)
     return TaskSpec(
         name=variant.lower().replace("-", "_"),
-        dataset_path=f"allenai/{variant}",
+        dataset_path="allenai/ai2_arc",
+        dataset_config=variant,
         dataset_split="validation",
         doc_to_text=_ctx,
         doc_to_choices=_choices,
@@ -188,7 +190,7 @@ def run_benchmark(
     from datasets import load_dataset
 
     print(f"Loading {task.name} ({task.dataset_path})...")
-    ds = load_dataset(task.dataset_path, split=task.dataset_split)
+    ds = load_dataset(task.dataset_path, name=task.dataset_config, split=task.dataset_split)
     n = len(ds) if limit == 0 else min(limit, len(ds))
     print(f"  {n} samples, mode={mode}")
 
@@ -289,10 +291,13 @@ def main():
     parser.add_argument("--workers", type=int, default=1, help="Concurrent workers")
     parser.add_argument("--output", default=None, help="Output JSON file")
     parser.add_argument("--timeout", type=int, default=300, help="Request timeout (s)")
+    parser.add_argument("--split", default=None, help="Dataset split override (e.g. test, validation)")
     args = parser.parse_args()
 
     client = ServerClient(args.url, timeout=args.timeout, max_workers=args.workers)
     task = TASKS[args.task]()
+    if args.split:
+        task.dataset_split = args.split
 
     t0 = time.time()
     result = run_benchmark(client, task, args.mode, limit=args.limit)
