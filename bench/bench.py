@@ -170,6 +170,20 @@ class ServerClient:
             prefix.append(target)
         return total, greedy
 
+    def score_multi(self, context_tokens: list[int], continuation_tokens_list: list[list[int]]) -> list[tuple[float, bool]]:
+        """Score multiple continuations against the same context in one request."""
+        if not context_tokens or not continuation_tokens_list:
+            return [(0.0, True)] * len(continuation_tokens_list)
+        data = self._post("/score_multi", {
+            "context": context_tokens[-2048:],
+            "continuations": continuation_tokens_list,
+            "cache_prompt": False,
+        })
+        results = []
+        for r in data["results"]:
+            results.append((float(r["logprob"]), bool(r["is_greedy"])))
+        return results
+
     def score_choice(self, mode: str, context_tokens: list[int], continuation_tokens: list[int]) -> tuple[float, bool]:
         if mode == "score":
             return self.score(context_tokens, continuation_tokens)
@@ -211,16 +225,29 @@ def run_benchmark(
 
     def _score_one(sample_idx: int, ctx_tokens, choices, label, context):
         choice_results = []
-        for choice_text in choices:
-            # Prepend a space to the continuation (lm-eval convention)
-            cont_tokens = client.tokenize(" " + choice_text)
-            logprob, is_greedy = client.score_choice(mode, ctx_tokens, cont_tokens)
-            byte_len = len(choice_text.encode("utf-8"))
-            choice_results.append({
-                "logprob": logprob,
-                "bytes": byte_len,
-                "is_greedy": is_greedy,
-            })
+        if mode == "score_multi":
+            # Batch all choices into a single /score_multi request
+            cont_tokens_list = [client.tokenize(" " + ct) for ct in choices]
+            scores = client.score_multi(ctx_tokens, cont_tokens_list)
+            for idx, choice_text in enumerate(choices):
+                logprob, is_greedy = scores[idx]
+                byte_len = len(choice_text.encode("utf-8"))
+                choice_results.append({
+                    "logprob": logprob,
+                    "bytes": byte_len,
+                    "is_greedy": is_greedy,
+                })
+        else:
+            for choice_text in choices:
+                # Prepend a space to the continuation (lm-eval convention)
+                cont_tokens = client.tokenize(" " + choice_text)
+                logprob, is_greedy = client.score_choice(mode, ctx_tokens, cont_tokens)
+                byte_len = len(choice_text.encode("utf-8"))
+                choice_results.append({
+                    "logprob": logprob,
+                    "bytes": byte_len,
+                    "is_greedy": is_greedy,
+                })
         return {
             "sample_idx": sample_idx,
             "choices": choice_results,
@@ -286,7 +313,7 @@ def main():
     parser = argparse.ArgumentParser(description="Tiny llama.cpp benchmark runner")
     parser.add_argument("--url", default="http://127.0.0.1:8010", help="Server URL")
     parser.add_argument("--task", required=True, choices=list(TASKS.keys()), help="Task to run")
-    parser.add_argument("--mode", default="score", choices=["score", "forced"], help="Scoring mode")
+    parser.add_argument("--mode", default="score", choices=["score", "score_multi", "forced"], help="Scoring mode")
     parser.add_argument("--limit", type=int, default=0, help="Limit samples (0 = full)")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent workers")
     parser.add_argument("--output", default=None, help="Output JSON file")

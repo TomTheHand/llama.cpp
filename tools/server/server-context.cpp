@@ -5039,6 +5039,85 @@ void server_routes::init_routes() {
         return res;
     };
 
+    this->post_score_multi = [this](const server_http_req & req) {
+        auto res = create_response();
+
+        try {
+            const json body = json::parse(req.body);
+
+            if (!body.contains("context") || !body.contains("continuations")) {
+                throw std::runtime_error("\"context\" and \"continuations\" are required");
+            }
+
+            auto get_tokens = [&](const json & val, bool add_special = false) -> llama_tokens {
+                if (val.is_string()) {
+                    return tokenize_mixed(ctx_server.vocab, val.get<std::string>(), add_special, true);
+                }
+                return val.get<llama_tokens>();
+            };
+
+            llama_tokens ctx_tokens = get_tokens(body.at("context"), true);
+            if (ctx_tokens.empty()) {
+                throw std::runtime_error("\"context\" must contain at least one token");
+            }
+
+            const auto & conts = body.at("continuations");
+            if (!conts.is_array() || conts.empty()) {
+                throw std::runtime_error("\"continuations\" must be a non-empty array");
+            }
+
+            const int32_t n_ctx = (int32_t) ctx_tokens.size();
+            const bool cache_prompt = json_value(body, "cache_prompt", false);
+
+            // Create one SCORE task per continuation
+            std::vector<server_task> tasks;
+            tasks.reserve(conts.size());
+            for (size_t i = 0; i < conts.size(); ++i) {
+                llama_tokens cont_tokens = get_tokens(conts[i], false);
+                if (cont_tokens.empty()) {
+                    throw std::runtime_error("each continuation must contain at least one token");
+                }
+
+                llama_tokens all_tokens;
+                all_tokens.reserve(ctx_tokens.size() + cont_tokens.size());
+                all_tokens = ctx_tokens;
+                all_tokens.insert(all_tokens.end(), cont_tokens.begin(), cont_tokens.end());
+
+                server_task task(SERVER_TASK_TYPE_SCORE);
+                task.id = res->rd.get_new_id();
+                task.score_context_tokens = n_ctx;
+                task.tokens = server_tokens(all_tokens, false);
+                task.params.n_predict = 0;
+                task.params.cache_prompt = cache_prompt;
+
+                tasks.push_back(std::move(task));
+            }
+
+            // Submit all tasks and wait for all results
+            res->rd.post_tasks(std::move(tasks));
+
+            auto all_results = res->rd.wait_for_all(req.should_stop);
+            if (all_results.is_terminated) {
+                return res;
+            } else if (all_results.error) {
+                res->error(all_results.error->to_json());
+                return res;
+            }
+
+            // Return results in order
+            json results_arr = json::array();
+            for (const auto & r : all_results.results) {
+                results_arr.push_back(r->to_json());
+            }
+
+            res->ok(json{{"results", results_arr}});
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        }
+
+        return res;
+    };
+
     this->post_tokenize = [this](const server_http_req & req) {
         auto res = create_response();
         const json body = json::parse(req.body);
