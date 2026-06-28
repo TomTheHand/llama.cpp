@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <utility>
 #include <fstream>
+#include <chrono>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -2264,6 +2265,10 @@ private:
         float total_logprob = 0.0f;
         bool  all_greedy    = true;
 
+        int32_t n_scored_positions = 0;
+
+        auto t_softmax_start = std::chrono::steady_clock::now();
+
         // Iterate over the batch to find positions with logits for this slot.
         // Logits at position k predict token k+1, so positions [n_ctx-1 .. n_ctx+n_cont-2]
         // predict continuation tokens [0 .. n_cont-1].
@@ -2278,6 +2283,8 @@ private:
             if (seq_pos < n_ctx_score - 1 || seq_pos >= n_ctx_score + n_cont_score - 1) {
                 continue;
             }
+
+            n_scored_positions++;
 
             // The continuation token that this position predicts
             const llama_token target_token = slot.task->tokens[seq_pos + 1];
@@ -2319,11 +2326,14 @@ private:
             }
         }
 
+        auto t_softmax_end = std::chrono::steady_clock::now();
+        auto softmax_us = std::chrono::duration_cast<std::chrono::microseconds>(t_softmax_end - t_softmax_start).count();
+
         res->logprob   = total_logprob;
         res->is_greedy = all_greedy;
 
-        SLT_INF(slot, "sending score result, logprob = %f, n_tokens = %d\n",
-                total_logprob, slot.task->n_tokens());
+        SLT_INF(slot, "score result: logprob = %f, n_tokens = %d, n_scored = %d, softmax = %.1f ms\n",
+                total_logprob, slot.task->n_tokens(), n_scored_positions, softmax_us / 1000.0);
 
         queue_results.send(std::move(res));
     }
@@ -3697,7 +3707,25 @@ private:
             n_empty_consecutive = 0;
         }
 
+        auto t_decode_start = std::chrono::steady_clock::now();
+
         const int ret = llama_decode(ctx_tgt, batch_view);
+
+        auto t_decode_end = std::chrono::steady_clock::now();
+        auto decode_us = std::chrono::duration_cast<std::chrono::microseconds>(t_decode_end - t_decode_start).count();
+
+        // Log decode time for score tasks
+        bool has_score_task = false;
+        for (auto & s : slots) {
+            if (s.is_processing() && s.task && s.task->type == SERVER_TASK_TYPE_SCORE) {
+                has_score_task = true;
+                break;
+            }
+        }
+        if (has_score_task) {
+            SRV_INF("decode: %.1f ms, batch_size = %d, n_tokens = %d\n",
+                    decode_us / 1000.0, batch_view.n_tokens, batch_view.n_tokens);
+        }
 
         metrics.on_decoded(slots);
 
@@ -4973,6 +5001,7 @@ void server_routes::init_routes() {
 
     this->post_score = [this](const server_http_req & req) {
         auto res = create_response();
+        auto t_req_start = std::chrono::steady_clock::now();
 
         try {
             const json body = json::parse(req.body);
@@ -5031,6 +5060,10 @@ void server_routes::init_routes() {
                 return res;
             }
 
+            auto t_req_end = std::chrono::steady_clock::now();
+            auto req_ms = std::chrono::duration_cast<std::chrono::microseconds>(t_req_end - t_req_start).count() / 1000.0;
+            SRV_INF("/score: %.1f ms total\n", req_ms);
+
             res->ok(all_results.results[0]->to_json());
         } catch (const std::exception & e) {
             res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
@@ -5041,6 +5074,7 @@ void server_routes::init_routes() {
 
     this->post_score_multi = [this](const server_http_req & req) {
         auto res = create_response();
+        auto t_req_start = std::chrono::steady_clock::now();
 
         try {
             const json body = json::parse(req.body);
@@ -5109,6 +5143,11 @@ void server_routes::init_routes() {
             for (const auto & r : all_results.results) {
                 results_arr.push_back(r->to_json());
             }
+
+            auto t_req_end = std::chrono::steady_clock::now();
+            auto req_ms = std::chrono::duration_cast<std::chrono::microseconds>(t_req_end - t_req_start).count() / 1000.0;
+
+            SRV_INF("/score_multi: %.1f ms total, %d continuations\n", req_ms, (int) conts.size());
 
             res->ok(json{{"results", results_arr}});
         } catch (const std::exception & e) {
